@@ -1,0 +1,8 @@
+# 單品牌範本設定檔（複製本範本建立新品牌商城時，優先修改此檔案與 .env）
+brand:
+  name: "Atelier Nord"
+  slug: "atelier-nord"
+  defaultCurrency: "TWD"
+  lowStockThreshold: 5
+  paymentTTLMinutes: 15
+  defaultReturnUrl: "http://localhost:3000/checkout/result"

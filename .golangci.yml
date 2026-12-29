@@ -1,0 +1,22 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+  exclusions:
+    paths:
+      - internal/db/coresql
+      - internal/db/paymentsql
+
+formatters:
+  enable:
+    - gofmt
