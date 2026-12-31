@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 
-	"github.com/brionac626/commerce-backend/internal/adapters/paymentmock"
 	"github.com/brionac626/commerce-backend/internal/modules/auth"
 	"github.com/brionac626/commerce-backend/internal/platform"
 )
@@ -96,9 +95,11 @@ func (h *Handler) paymentWebhook(c echo.Context) error {
 	if err != nil {
 		return platform.BadRequest("invalid-body", "無法讀取 Webhook 請求內容")
 	}
-	headers := map[string]string{
-		paymentmock.HeaderSignature: c.Request().Header.Get(paymentmock.HeaderSignature),
-		paymentmock.HeaderEventID:   c.Request().Header.Get(paymentmock.HeaderEventID),
+	headers := make(map[string]string, len(c.Request().Header))
+	for k, vals := range c.Request().Header {
+		if len(vals) > 0 {
+			headers[k] = vals[0]
+		}
 	}
 	ack, err := h.service.HandlePaymentWebhook(c.Request().Context(), rawBody, headers)
 	if err != nil {

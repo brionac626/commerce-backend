@@ -18,6 +18,10 @@ type CreateSessionInput struct {
 	WebhookURL       string
 	ReturnURL        string
 	ExpiresInSeconds int
+	IdempotencyKey   string
+	CustomerName     string
+	CustomerPhone    string
+	Metadata         map[string]string
 }
 
 // CreateSessionOutput holds the external payment session reference and browser redirect URL.
@@ -36,7 +40,7 @@ type RefundInput struct {
 // VerifiedWebhookEvent represents a signature-verified payment lifecycle event.
 type VerifiedWebhookEvent struct {
 	EventID       string
-	EventType     string // payment.succeeded | payment.failed | payment.expired | refund.succeeded
+	EventType     string // payment.succeeded | payment.captured | payment.pending_action | payment.authorized | payment.failed | payment.expired | payment.voided | refund.succeeded | refund.failed
 	SessionID     string
 	OrderID       string
 	Amount        platform.Money

@@ -205,6 +205,13 @@ func (s *Service) CreateOrder(ctx context.Context, input CreateOrderInput) (Crea
 		WebhookURL:       s.cfg.WebhookURL,
 		ReturnURL:        returnURL,
 		ExpiresInSeconds: int(s.cfg.PaymentTTL.Seconds()),
+		IdempotencyKey:   "order-" + orderDTO.ID.String(),
+		CustomerName:     input.ShippingAddress.RecipientName,
+		CustomerPhone:    input.ShippingAddress.Phone,
+		Metadata: map[string]string{
+			"source":      "commerce-core",
+			"orderNumber": orderDTO.OrderNumber,
+		},
 	})
 	if err != nil {
 		s.logger.Error("payment session creation failed; compensating order", "order_id", orderDTO.ID, "error", err)
@@ -455,12 +462,12 @@ func (s *Service) HandlePaymentWebhook(ctx context.Context, rawBody []byte, head
 	}
 
 	switch evt.EventType {
-	case "payment.succeeded":
+	case "payment.succeeded", "payment.captured":
 		if ord.Status == StatusPaid {
 			break
 		}
 		if err := ValidateTransition(ord.Status, StatusPaid); err != nil {
-			s.logger.Warn("ignoring payment.succeeded for non-pending order", "order_id", ord.ID, "status", ord.Status)
+			s.logger.Warn("ignoring payment completion webhook for non-pending order", "event_type", evt.EventType, "order_id", ord.ID, "status", ord.Status)
 			break
 		}
 		ref := evt.SessionID
@@ -479,12 +486,17 @@ func (s *Service) HandlePaymentWebhook(ctx context.Context, rawBody []byte, head
 			return WebhookAck{}, err
 		}
 
-	case "payment.failed", "payment.expired":
+	case "payment.pending_action", "payment.authorized":
+		// Intermediate non-terminal state (ATM/CVS instruction issued or manual auth held).
+		// Record processed event ID and keep the order in PENDING_PAYMENT to avoid 422 retries.
+		s.logger.Info("received intermediate payment webhook", "event_type", evt.EventType, "order_id", ord.ID, "session_id", evt.SessionID, "status", ord.Status)
+
+	case "payment.failed", "payment.expired", "payment.voided":
 		if ord.Status == StatusCancelled {
 			break
 		}
 		if err := ValidateTransition(ord.Status, StatusCancelled); err != nil {
-			s.logger.Warn("ignoring payment failure/expiry for non-pending order", "order_id", ord.ID, "status", ord.Status)
+			s.logger.Warn("ignoring payment failure/expiry/void for non-pending order", "event_type", evt.EventType, "order_id", ord.ID, "status", ord.Status)
 			break
 		}
 		if err := s.cancelAndRestockTx(ctx, tx, ord.ID, evt.EventType, evt.FailureReason); err != nil {
@@ -512,6 +524,10 @@ func (s *Service) HandlePaymentWebhook(ctx context.Context, rawBody []byte, head
 		}); err != nil {
 			return WebhookAck{}, err
 		}
+
+	case "refund.failed":
+		s.logger.Warn("payment refund failed webhook received", "order_id", ord.ID, "session_id", evt.SessionID, "reason", evt.FailureReason, "status", ord.Status)
+
 	default:
 		return WebhookAck{}, platform.ValidationError(fmt.Sprintf("不支援的 Webhook 事件類型：%s", evt.EventType))
 	}

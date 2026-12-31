@@ -156,32 +156,6 @@ func LoadCoreConfig() (CoreConfig, error) {
 	}, nil
 }
 
-// PaymentMockConfig configures the independent payment-mock-service (:8081).
-type PaymentMockConfig struct {
-	Port               string
-	DatabaseURL        string
-	PublicBaseURL      string
-	MerchantAPIKey     string
-	WebhookSecret      string
-	RetryDelays        []time.Duration
-	CORSAllowedOrigins []string
-	ServiceVersion     string
-}
-
-// LoadPaymentMockConfig reads PaymentMockConfig from environment variables.
-func LoadPaymentMockConfig() PaymentMockConfig {
-	return PaymentMockConfig{
-		Port:               envString("PORT", "8081"),
-		DatabaseURL:        envString("DATABASE_URL", "postgres://commerce:commerce_dev_password@localhost:5432/payment_mock?sslmode=disable"),
-		PublicBaseURL:      strings.TrimRight(envString("PUBLIC_BASE_URL", "http://localhost:8081"), "/"),
-		MerchantAPIKey:     envString("MERCHANT_API_KEY", "dev-merchant-api-key"),
-		WebhookSecret:      envString("WEBHOOK_SECRET", "dev-webhook-hmac-secret"),
-		RetryDelays:        []time.Duration{1 * time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute},
-		CORSAllowedOrigins: envCSV("CORS_ALLOWED_ORIGINS", []string{"http://localhost:3000", "http://localhost:5173"}),
-		ServiceVersion:     envString("SERVICE_VERSION", "0.1.0"),
-	}
-}
-
 func envString(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v

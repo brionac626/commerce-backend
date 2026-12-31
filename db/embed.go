@@ -14,23 +14,11 @@ import (
 //go:embed migrations/commerce_core/*.sql
 var commerceCoreMigrations embed.FS
 
-//go:embed migrations/payment_mock/*.sql
-var paymentMockMigrations embed.FS
-
 // MigrateCommerceCore runs all pending goose migrations for the commerce_core database.
 func MigrateCommerceCore(ctx context.Context, pool *pgxpool.Pool) error {
 	sub, err := fs.Sub(commerceCoreMigrations, "migrations/commerce_core")
 	if err != nil {
 		return fmt.Errorf("sub commerce_core migrations: %w", err)
-	}
-	return runMigrations(ctx, pool, sub)
-}
-
-// MigratePaymentMock runs all pending goose migrations for the payment_mock database.
-func MigratePaymentMock(ctx context.Context, pool *pgxpool.Pool) error {
-	sub, err := fs.Sub(paymentMockMigrations, "migrations/payment_mock")
-	if err != nil {
-		return fmt.Errorf("sub payment_mock migrations: %w", err)
 	}
 	return runMigrations(ctx, pool, sub)
 }

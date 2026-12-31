@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/brionac626/payment-mock-service/pkg/mockpay"
 
 	"github.com/brionac626/commerce-backend/db"
 	"github.com/brionac626/commerce-backend/internal/adapters/paymentmock"
@@ -30,21 +34,354 @@ import (
 	"github.com/brionac626/commerce-backend/internal/modules/catalog"
 	"github.com/brionac626/commerce-backend/internal/modules/media"
 	"github.com/brionac626/commerce-backend/internal/modules/order"
-	paymentmocksvc "github.com/brionac626/commerce-backend/internal/paymentmock"
 	"github.com/brionac626/commerce-backend/internal/platform"
 )
 
 type testEnv struct {
 	ctx        context.Context
 	corePool   *pgxpool.Pool
-	payPool    *pgxpool.Pool
 	redis      *redis.Client
 	coreSrv    *app.CoreServer
 	coreHTTP   *httptest.Server
-	paySvc     *paymentmocksvc.Service
-	payHTTP    *httptest.Server
+	payURL     string
+	payClient  *mockpay.Client
 	adminToken string
 	cfg        config.CoreConfig
+}
+
+type stubSessionRecord struct {
+	session   mockpay.Session
+	webhook   string
+	lastEvent mockpay.WebhookEvent
+}
+
+// newMockPaymentStub spins up a lightweight in-process httptest server implementing the
+// standalone payment-mock-service HTTP contract when COMMERCE_TEST_PAYMENT_MOCK_URL is unset.
+func newMockPaymentStub(t *testing.T, apiKey, webhookSecret string) *httptest.Server {
+	t.Helper()
+
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		seq     atomic.Int64
+		byID    = make(map[string]*stubSessionRecord)
+		byIdem  = make(map[string]string)
+		httpSrv *httptest.Server
+	)
+
+	dispatchWebhook := func(sessionID string, evt mockpay.WebhookEvent) {
+		mu.Lock()
+		rec, ok := byID[sessionID]
+		if !ok {
+			mu.Unlock()
+			return
+		}
+		target := rec.webhook
+		attemptNum := int32(len(rec.session.WebhookAttempts) + 1)
+		mu.Unlock()
+
+		raw, err := json.Marshal(evt)
+		if err != nil {
+			return
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, reqErr := http.NewRequest(http.MethodPost, target, bytes.NewReader(raw))
+			if reqErr != nil {
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(mockpay.HeaderEventID, evt.EventID)
+			req.Header.Set(mockpay.HeaderSignature, mockpay.SignPayload(webhookSecret, time.Now().UTC(), raw))
+
+			var statusPtr *int32
+			client := &http.Client{Timeout: 5 * time.Second}
+			resp, doErr := client.Do(req)
+			if doErr == nil {
+				st := int32(resp.StatusCode)
+				statusPtr = &st
+				_ = resp.Body.Close()
+			}
+
+			mu.Lock()
+			if r, exists := byID[sessionID]; exists {
+				r.session.WebhookAttempts = append(r.session.WebhookAttempts, mockpay.WebhookAttempt{
+					EventID:       evt.EventID,
+					EventType:     evt.EventType,
+					AttemptNumber: attemptNum,
+					HTTPStatus:    statusPtr,
+					DeliveredAt:   time.Now().UTC(),
+				})
+			}
+			mu.Unlock()
+		}()
+	}
+
+	requireAPIKey := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Header.Get(mockpay.HeaderAPIKey) != apiKey {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(mockpay.ProblemDetail{
+				Type:   "https://payment-mock.local/problems/unauthorized",
+				Title:  "Unauthorized",
+				Status: http.StatusUnauthorized,
+				Detail: "invalid merchant api key",
+			})
+			return false
+		}
+		return true
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "payment-mock-service-stub"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "payment-mock-service-stub"})
+	})
+
+	mux.HandleFunc("POST /api/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAPIKey(w, r) {
+			return
+		}
+		var req mockpay.CreateSessionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		idemKey := strings.TrimSpace(r.Header.Get(mockpay.HeaderIdempotencyKey))
+
+		mu.Lock()
+		if idemKey != "" {
+			if existingID, ok := byIdem[idemKey]; ok {
+				sess := byID[existingID].session
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(sess)
+				return
+			}
+		}
+
+		now := time.Now().UTC()
+		ttl := req.ExpiresInSeconds
+		if ttl <= 0 {
+			ttl = 900
+		}
+		sessionID := fmt.Sprintf("ps_stub_%06d", seq.Add(1))
+		sess := mockpay.Session{
+			SessionID:       sessionID,
+			MerchantID:      "default",
+			ProviderProfile: "standard",
+			OrderID:         req.OrderID,
+			OrderNumber:     req.OrderNumber,
+			Status:          "PENDING",
+			Amount:          req.Amount,
+			CheckoutURL:     httpSrv.URL + "/checkout/" + sessionID,
+			ReturnURL:       req.ReturnURL,
+			Metadata:        req.Metadata,
+			Customer:        req.Customer,
+			WebhookAttempts: []mockpay.WebhookAttempt{},
+			ExpiresAt:       now.Add(time.Duration(ttl) * time.Second),
+			CreatedAt:       now,
+		}
+		byID[sessionID] = &stubSessionRecord{session: sess, webhook: req.WebhookURL}
+		if idemKey != "" {
+			byIdem[idemKey] = sessionID
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(sess)
+	})
+
+	mux.HandleFunc("GET /api/v1/sessions/{sessionId}", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAPIKey(w, r) {
+			return
+		}
+		mu.Lock()
+		rec, ok := byID[r.PathValue("sessionId")]
+		if !ok {
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		sessCopy := rec.session
+		sessCopy.WebhookAttempts = append([]mockpay.WebhookAttempt{}, rec.session.WebhookAttempts...)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sessCopy)
+	})
+
+	mux.HandleFunc("GET /checkout/{sessionId}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		rec, ok := byID[r.PathValue("sessionId")]
+		var orderNumber string
+		if ok {
+			orderNumber = rec.session.OrderNumber
+		}
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "<!doctype html><html><body><h1>Mock Payment Simulator</h1><p>%s</p></body></html>", html.EscapeString(orderNumber))
+	})
+
+	mux.HandleFunc("POST /api/v1/sessions/{sessionId}/simulate", func(w http.ResponseWriter, r *http.Request) {
+		sessionID := r.PathValue("sessionId")
+		var req mockpay.SimulateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+
+		mu.Lock()
+		rec, ok := byID[sessionID]
+		if !ok {
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		if req.Action == "replay_webhook" {
+			evt := rec.lastEvent
+			sessCopy := rec.session
+			mu.Unlock()
+			if evt.EventID == "" {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			dispatchWebhook(sessionID, evt)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(mockpay.SimulateResponse{
+				Session:            sessCopy,
+				TriggeredEventType: evt.EventType,
+				RedirectURL:        sessCopy.ReturnURL,
+			})
+			return
+		}
+
+		now := time.Now().UTC()
+		var evtType string
+		var failReason *string
+		switch req.Action {
+		case "succeed":
+			rec.session.Status = "SUCCEEDED"
+			evtType = "payment.succeeded"
+		case "issue_virtual_account":
+			rec.session.Status = "AWAITING_ACTION"
+			evtType = "payment.pending_action"
+			rec.session.PaymentInstruction = &mockpay.PaymentInstruction{
+				Type:          "atm",
+				BankCode:      "822",
+				AccountNumber: "1234567890123456",
+				ExpiresAt:     rec.session.ExpiresAt,
+			}
+		case "complete_async_payment":
+			rec.session.Status = "SUCCEEDED"
+			evtType = "payment.succeeded"
+		case "fail_insufficient_funds":
+			rec.session.Status = "FAILED"
+			evtType = "payment.failed"
+			msg := "insufficient_funds"
+			failReason = &msg
+		case "fail_3ds":
+			rec.session.Status = "FAILED"
+			evtType = "payment.failed"
+			msg := "3ds_failed"
+			failReason = &msg
+		case "expire":
+			rec.session.Status = "EXPIRED"
+			evtType = "payment.expired"
+		default:
+			mu.Unlock()
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+
+		evt := mockpay.WebhookEvent{
+			EventID:            fmt.Sprintf("evt_stub_%06d", seq.Add(1)),
+			EventType:          evtType,
+			SessionID:          rec.session.SessionID,
+			MerchantID:         rec.session.MerchantID,
+			OrderID:            rec.session.OrderID,
+			Amount:             rec.session.Amount,
+			FailureReason:      failReason,
+			PaymentInstruction: rec.session.PaymentInstruction,
+			OccurredAt:         now,
+		}
+		rec.lastEvent = evt
+		sessCopy := rec.session
+		mu.Unlock()
+
+		dispatchWebhook(sessionID, evt)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(mockpay.SimulateResponse{
+			Session:            sessCopy,
+			TriggeredEventType: evtType,
+			RedirectURL:        sessCopy.ReturnURL,
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/refunds", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAPIKey(w, r) {
+			return
+		}
+		var req mockpay.RefundRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		mu.Lock()
+		rec, ok := byID[req.SessionID]
+		if !ok {
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		now := time.Now().UTC()
+		refundID := fmt.Sprintf("rf_stub_%06d", seq.Add(1))
+		rec.session.Status = "REFUNDED"
+		evt := mockpay.WebhookEvent{
+			EventID:    fmt.Sprintf("evt_stub_%06d", seq.Add(1)),
+			EventType:  "refund.succeeded",
+			SessionID:  rec.session.SessionID,
+			MerchantID: rec.session.MerchantID,
+			OrderID:    rec.session.OrderID,
+			Amount:     req.Amount,
+			RefundID:   refundID,
+			OccurredAt: now,
+		}
+		rec.lastEvent = evt
+		mu.Unlock()
+
+		dispatchWebhook(req.SessionID, evt)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(mockpay.RefundRecord{
+			RefundID:  refundID,
+			SessionID: req.SessionID,
+			Status:    "SUCCEEDED",
+			Amount:    req.Amount,
+			Reason:    req.Reason,
+			CreatedAt: now,
+		})
+	})
+
+	httpSrv = httptest.NewServer(mux)
+	t.Cleanup(func() {
+		wg.Wait()
+		httpSrv.Close()
+	})
+	return httpSrv
 }
 
 func envOr(key, fallback string) string {
@@ -59,31 +396,24 @@ func setupEnv(t *testing.T) *testEnv {
 	ctx := context.Background()
 
 	coreDSN := envOr("COMMERCE_TEST_CORE_DSN", "postgres://commerce:commerce_dev_password@127.0.0.1:5432/commerce_core?sslmode=disable")
-	payDSN := envOr("COMMERCE_TEST_PAYMENT_DSN", "postgres://commerce:commerce_dev_password@127.0.0.1:5432/payment_mock?sslmode=disable")
 	redisURL := envOr("COMMERCE_TEST_REDIS_URL", "redis://127.0.0.1:6379/0")
 	minioEndpoint := envOr("COMMERCE_TEST_S3_ENDPOINT", "http://127.0.0.1:9000")
+	payMockURL := strings.TrimRight(os.Getenv("COMMERCE_TEST_PAYMENT_MOCK_URL"), "/")
+	apiKey := envOr("COMMERCE_TEST_PAYMENT_API_KEY", "dev-merchant-api-key")
+	webhookSecret := envOr("COMMERCE_TEST_PAYMENT_WEBHOOK_SECRET", "dev-webhook-hmac-secret")
 
 	corePool, err := platform.NewPostgresPool(ctx, coreDSN)
 	if err != nil {
 		t.Fatalf("connect core postgres: %v", err)
 	}
-	payPool, err := platform.NewPostgresPool(ctx, payDSN)
-	if err != nil {
-		corePool.Close()
-		t.Fatalf("connect payment postgres: %v", err)
-	}
 	redisClient, err := platform.NewRedisClient(ctx, redisURL)
 	if err != nil {
 		corePool.Close()
-		payPool.Close()
 		t.Fatalf("connect redis: %v", err)
 	}
 
 	if err := db.MigrateCommerceCore(ctx, corePool); err != nil {
 		t.Fatalf("migrate commerce_core: %v", err)
-	}
-	if err := db.MigratePaymentMock(ctx, payPool); err != nil {
-		t.Fatalf("migrate payment_mock: %v", err)
 	}
 
 	// Clean slate for deterministic tests
@@ -91,22 +421,24 @@ func setupEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("truncate core tables: %v", err)
 	}
-	_, err = payPool.Exec(ctx, `TRUNCATE TABLE refund_records, webhook_attempts, payment_sessions CASCADE`)
-	if err != nil {
-		t.Fatalf("truncate payment tables: %v", err)
-	}
 	_ = redisClient.FlushDB(ctx).Err()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	webhookSecret := "integration-webhook-secret"
-	apiKey := "integration-merchant-key"
 
-	// Boot payment-mock-service on ephemeral port
-	var paySvc *paymentmocksvc.Service
-	payEcho := platform.NewEchoServer(logger, []string{"*"})
-	payHTTP := httptest.NewServer(payEcho)
-	paySvc = paymentmocksvc.NewService(payPool, payHTTP.URL, webhookSecret, []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}, logger)
-	paymentmocksvc.NewHandler(paySvc, apiKey, "0.1.0").RegisterRoutes(payEcho)
+	var payURL string
+	if payMockURL != "" {
+		readyResp, readyErr := http.Get(payMockURL + "/readyz")
+		if readyErr != nil {
+			t.Fatalf("standalone payment-mock-service not reachable at %s/readyz: %v", payMockURL, readyErr)
+		}
+		assertStatus(t, readyResp, http.StatusOK)
+		_ = readyResp.Body.Close()
+		payURL = payMockURL
+	} else {
+		stub := newMockPaymentStub(t, apiKey, webhookSecret)
+		payURL = stub.URL
+	}
+	payClient := mockpay.NewClient(payURL, apiKey, webhookSecret)
 
 	cfg := config.CoreConfig{
 		JWTSecret:             "integration-jwt-secret-key-min-32-bytes",
@@ -118,8 +450,8 @@ func setupEnv(t *testing.T) *testEnv {
 		S3AccessKey:           "minioadmin",
 		S3SecretKey:           "minioadmin_dev_password",
 		S3Region:              "us-east-1",
-		PaymentMockBaseURL:    payHTTP.URL,
-		PaymentMockPublicURL:  payHTTP.URL,
+		PaymentMockBaseURL:    payURL,
+		PaymentMockPublicURL:  payURL,
 		PaymentMerchantAPIKey: apiKey,
 		PaymentWebhookSecret:  webhookSecret,
 		WebhookMaxSkew:        5 * time.Minute,
@@ -147,9 +479,8 @@ func setupEnv(t *testing.T) *testEnv {
 		}
 	}
 
-	var coreHTTP *httptest.Server
 	coreSrv := app.BuildCoreServer(cfg, corePool, redisClient, storage, nil, logger)
-	coreHTTP = httptest.NewServer(coreSrv.Echo)
+	coreHTTP := httptest.NewServer(coreSrv.Echo)
 	cfg.CoreWebhookURL = coreHTTP.URL + "/api/v1/webhooks/payment"
 
 	// Re-build order service with the actual coreHTTP webhook URL.
@@ -171,24 +502,20 @@ func setupEnv(t *testing.T) *testEnv {
 	}
 
 	env := &testEnv{
-		ctx:      ctx,
-		corePool: corePool,
-		payPool:  payPool,
-		redis:    redisClient,
-		coreSrv:  coreSrv,
-		coreHTTP: coreHTTP,
-		paySvc:   paySvc,
-		payHTTP:  payHTTP,
-		cfg:      cfg,
+		ctx:       ctx,
+		corePool:  corePool,
+		redis:     redisClient,
+		coreSrv:   coreSrv,
+		coreHTTP:  coreHTTP,
+		payURL:    payURL,
+		payClient: payClient,
+		cfg:       cfg,
 	}
 
 	t.Cleanup(func() {
-		paySvc.Wait()
 		coreHTTP.Close()
-		payHTTP.Close()
 		_ = redisClient.Close()
 		corePool.Close()
-		payPool.Close()
 	})
 
 	loginResp := env.doJSON(t, http.MethodPost, coreHTTP.URL+"/api/v1/auth/login", "", nil, map[string]string{
@@ -299,7 +626,7 @@ func (e *testEnv) createSampleProduct(t *testing.T, slug, skuCode string, priceM
 
 func (e *testEnv) waitForOrderStatus(t *testing.T, bearer string, orderID uuid.UUID, want string) order.OrderDTO {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		resp := e.doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/orders/%s", e.coreHTTP.URL, orderID), bearer, nil, nil)
 		assertStatus(t, resp, http.StatusOK)
@@ -312,6 +639,20 @@ func (e *testEnv) waitForOrderStatus(t *testing.T, bearer string, orderID uuid.U
 	}
 	t.Fatalf("order %s did not reach status %s in time", orderID, want)
 	return order.OrderDTO{}
+}
+
+func (e *testEnv) waitForWebhookAttempts(t *testing.T, sessionID string, minCount int) mockpay.Session {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		sess, err := e.payClient.GetSession(e.ctx, sessionID)
+		if err == nil && len(sess.WebhookAttempts) >= minCount {
+			return sess
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("session %s did not record >= %d webhook attempts in time", sessionID, minCount)
+	return mockpay.Session{}
 }
 
 func TestPhase2FullEndToEnd(t *testing.T) {
@@ -327,7 +668,7 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 		assertStatus(t, r2, http.StatusOK)
 		_ = r2.Body.Close()
 
-		r3 := env.doJSON(t, http.MethodGet, env.payHTTP.URL+"/healthz", "", nil, nil)
+		r3 := env.doJSON(t, http.MethodGet, env.payURL+"/healthz", "", nil, nil)
 		assertStatus(t, r3, http.StatusOK)
 		_ = r3.Body.Close()
 
@@ -537,7 +878,7 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 		}
 	})
 
-	// BE-M4: Mock Payment Simulator, HMAC Webhook, Replay Idempotency, Forged 401, Failure/Expiry Restock
+	// BE-M4: Mock Payment Simulator, HMAC Webhook, Replay Idempotency, Forged 401, Async ATM, Failure/Expiry Restock
 	t.Run("BE-M4_MockPayment_Webhook_Replay_Restock", func(t *testing.T) {
 		item := env.createSampleProduct(t, "ceramic-cup", "CUP-001", 880, 10)
 		skuID := item.Skus[0].ID
@@ -582,8 +923,8 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 
 		// Forged signature rejected with 401
 		forged := env.doJSON(t, http.MethodPost, env.coreHTTP.URL+"/api/v1/webhooks/payment", "", map[string]string{
-			paymentmock.HeaderSignature: "t=1798500000,v1=deadbeef",
-			paymentmock.HeaderEventID:   "evt_forged_1",
+			mockpay.HeaderSignature: "t=1798500000,v1=deadbeef",
+			mockpay.HeaderEventID:   "evt_forged_1",
 		}, map[string]any{
 			"eventId":    "evt_forged_1",
 			"eventType":  "payment.succeeded",
@@ -595,35 +936,41 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 		assertStatus(t, forged, http.StatusUnauthorized)
 		_ = forged.Body.Close()
 
-		simOK := env.doJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/simulate", env.payHTTP.URL, ordOK.PaymentSessionID), "", nil, map[string]string{
-			"action": "succeed",
-		})
-		assertStatus(t, simOK, http.StatusOK)
-		_ = simOK.Body.Close()
-		env.paySvc.Wait()
-
+		if _, err := env.payClient.Simulate(env.ctx, ordOK.PaymentSessionID, mockpay.SimulateRequest{Action: "succeed"}); err != nil {
+			t.Fatalf("simulate succeed: %v", err)
+		}
 		env.waitForOrderStatus(t, buyer.AccessToken, ordOK.Order.ID, order.StatusPaid)
 
 		// Replay webhook returns duplicate=true with 200 ACK
-		simReplay := env.doJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/simulate", env.payHTTP.URL, ordOK.PaymentSessionID), "", nil, map[string]string{
-			"action": "replay_webhook",
-		})
-		assertStatus(t, simReplay, http.StatusOK)
-		_ = simReplay.Body.Close()
-		env.paySvc.Wait()
+		if _, err := env.payClient.Simulate(env.ctx, ordOK.PaymentSessionID, mockpay.SimulateRequest{Action: "replay_webhook"}); err != nil {
+			t.Fatalf("simulate replay_webhook: %v", err)
+		}
 
-		// Confirm webhook replay attempt logged in payment_mock DB
-		sessResp := env.doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/sessions/%s", env.payHTTP.URL, ordOK.PaymentSessionID), "", map[string]string{
-			paymentmock.HeaderAPIKey: env.cfg.PaymentMerchantAPIKey,
-		}, nil)
-		assertStatus(t, sessResp, http.StatusOK)
-		var sessDTO paymentmocksvc.SessionDTO
-		decodeJSON(t, sessResp, &sessDTO)
+		// Confirm webhook replay attempt logged in payment-mock-service
+		sessDTO := env.waitForWebhookAttempts(t, ordOK.PaymentSessionID, 2)
 		if len(sessDTO.WebhookAttempts) < 2 {
 			t.Fatalf("expected >= 2 webhook attempts recorded, got %d", len(sessDTO.WebhookAttempts))
 		}
 
-		// 2. Failure & Expiry simulations restock SKU
+		// 2. Async ATM flow: issue_virtual_account (payment.pending_action) keeps PENDING_PAYMENT -> complete_async_payment -> PAID
+		ordATM := placeOrder("flow-atm-async-01", 1)
+		if _, err := env.payClient.Simulate(env.ctx, ordATM.PaymentSessionID, mockpay.SimulateRequest{Action: "issue_virtual_account"}); err != nil {
+			t.Fatalf("simulate issue_virtual_account: %v", err)
+		}
+		env.waitForWebhookAttempts(t, ordATM.PaymentSessionID, 1)
+		atmCheck := env.doJSON(t, http.MethodGet, fmt.Sprintf("%s/api/v1/orders/%s", env.coreHTTP.URL, ordATM.Order.ID), buyer.AccessToken, nil, nil)
+		assertStatus(t, atmCheck, http.StatusOK)
+		var atmDTO order.OrderDTO
+		decodeJSON(t, atmCheck, &atmDTO)
+		if atmDTO.Status != order.StatusPendingPayment {
+			t.Fatalf("expected order to remain PENDING_PAYMENT after payment.pending_action, got %s", atmDTO.Status)
+		}
+		if _, err := env.payClient.Simulate(env.ctx, ordATM.PaymentSessionID, mockpay.SimulateRequest{Action: "complete_async_payment"}); err != nil {
+			t.Fatalf("simulate complete_async_payment: %v", err)
+		}
+		env.waitForOrderStatus(t, buyer.AccessToken, ordATM.Order.ID, order.StatusPaid)
+
+		// 3. Failure & Expiry simulations restock SKU
 		for _, tc := range []struct {
 			key    string
 			action string
@@ -633,16 +980,13 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 			{"flow-expire-00001", "expire"},
 		} {
 			o := placeOrder(tc.key, 1)
-			r := env.doJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/simulate", env.payHTTP.URL, o.PaymentSessionID), "", nil, map[string]string{
-				"action": tc.action,
-			})
-			assertStatus(t, r, http.StatusOK)
-			_ = r.Body.Close()
-			env.paySvc.Wait()
+			if _, err := env.payClient.Simulate(env.ctx, o.PaymentSessionID, mockpay.SimulateRequest{Action: tc.action}); err != nil {
+				t.Fatalf("simulate %s: %v", tc.action, err)
+			}
 			env.waitForOrderStatus(t, buyer.AccessToken, o.Order.ID, order.StatusCancelled)
 		}
 
-		// 3. Auto expiry worker cancels overdue PENDING_PAYMENT order and restocks
+		// 4. Auto expiry worker cancels overdue PENDING_PAYMENT order and restocks
 		overdue := placeOrder("flow-auto-expire1", 2)
 		if _, err := env.corePool.Exec(env.ctx, `UPDATE orders SET expires_at = now() - interval '1 minute' WHERE id = $1`, overdue.Order.ID); err != nil {
 			t.Fatalf("backdate expires_at: %v", err)
@@ -653,13 +997,13 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 		}
 		env.waitForOrderStatus(t, buyer.AccessToken, overdue.Order.ID, order.StatusCancelled)
 
-		// Original 10 stock - 2 (paid) = 8 remaining (all 3 failed/expired + 1 auto-expired restocked)
+		// Original 10 stock - 2 (succeed) - 1 (ATM succeed) = 7 remaining (all 3 failed/expired + 1 auto-expired restocked)
 		var stock int32
 		if err := env.corePool.QueryRow(env.ctx, `SELECT stock_qty FROM product_skus WHERE id = $1`, skuID).Scan(&stock); err != nil {
 			t.Fatalf("check stock after restocks: %v", err)
 		}
-		if stock != 8 {
-			t.Fatalf("expected stock 8 after failed/expired restocks, got %d", stock)
+		if stock != 7 {
+			t.Fatalf("expected stock 7 after failed/expired restocks, got %d", stock)
 		}
 	})
 
@@ -685,10 +1029,9 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 		var o1 order.CreateOrderResponse
 		decodeJSON(t, o1Resp, &o1)
 
-		sim := env.doJSON(t, http.MethodPost, fmt.Sprintf("%s/api/v1/sessions/%s/simulate", env.payHTTP.URL, o1.PaymentSessionID), "", nil, map[string]string{"action": "succeed"})
-		assertStatus(t, sim, http.StatusOK)
-		_ = sim.Body.Close()
-		env.paySvc.Wait()
+		if _, err := env.payClient.Simulate(env.ctx, o1.PaymentSessionID, mockpay.SimulateRequest{Action: "succeed"}); err != nil {
+			t.Fatalf("simulate succeed: %v", err)
+		}
 		env.waitForOrderStatus(t, buyer.AccessToken, o1.Order.ID, order.StatusPaid)
 
 		// Search admin orders by buyer email
@@ -731,7 +1074,6 @@ func TestPhase2FullEndToEnd(t *testing.T) {
 		if refunding.Status != order.StatusRefunding {
 			t.Fatalf("expected REFUNDING, got %s", refunding.Status)
 		}
-		env.paySvc.Wait()
 		env.waitForOrderStatus(t, buyer.AccessToken, o1.Order.ID, order.StatusRefunded)
 
 		// Order 2: PENDING_PAYMENT -> Admin Cancel -> CANCELLED + restock

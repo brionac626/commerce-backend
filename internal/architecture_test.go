@@ -9,11 +9,11 @@ import (
 	"testing"
 )
 
-// TestPaymentMockIsolation ensures payment-mock-service never imports commerce-core modules or coresql.
-func TestPaymentMockIsolation(t *testing.T) {
+// TestCoreModulesDoNotImportAdaptersOrPaymentSDK ensures core modules depend only on ports, not concrete adapters or payment-mock-service.
+func TestCoreModulesDoNotImportAdaptersOrPaymentSDK(t *testing.T) {
 	fset := token.NewFileSet()
-	err := filepath.Walk("paymentmock", func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") {
+	err := filepath.Walk("modules", func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
 		}
 		file, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
@@ -22,14 +22,14 @@ func TestPaymentMockIsolation(t *testing.T) {
 		}
 		for _, imp := range file.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
-			if strings.Contains(impPath, "/internal/modules/") || strings.Contains(impPath, "/internal/db/coresql") {
-				t.Errorf("paymentmock file %s must not import core package %s", path, impPath)
+			if strings.Contains(impPath, "/internal/adapters/") || strings.Contains(impPath, "github.com/brionac626/payment-mock-service") {
+				t.Errorf("module file %s must depend on ports interfaces, not concrete package %s", path, impPath)
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("walk paymentmock: %v", err)
+		t.Fatalf("walk modules: %v", err)
 	}
 }
 

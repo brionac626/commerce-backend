@@ -15,7 +15,6 @@ linters:
   exclusions:
     paths:
       - internal/db/coresql
-      - internal/db/paymentsql
 
 formatters:
   enable:
